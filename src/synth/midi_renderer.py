@@ -1,9 +1,7 @@
 import pretty_midi
 import soundfile as sf
 import numpy as np
-
-CANAL_BATERIA = 9  # precisa bater com o valor usado em drums.py
-
+from src.arranger.drums import CANAL_BATERIA
 
 def export_events_to_midi(
     eventos_midi, caminho_arquivo="output.mid", program_instrument=0
