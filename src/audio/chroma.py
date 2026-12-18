@@ -1,6 +1,8 @@
 import numpy as np
-from src.harmony.harmony import NOTE_NAMES, get_scale_notes
 import pandas as pd
+
+from src.arranger.meter import Meter
+from src.harmony.harmony import NOTE_NAMES, get_scale_notes
 
 
 def extract_chroma(
@@ -9,11 +11,11 @@ def extract_chroma(
     confidence,
     bpm,
     tom,
-    beats_per_bar=4,
     conf_thresh=0,
     offset=0.0,
     quantizar_para_tom=False,
     min_voiced_ratio=0.15,
+    meter=Meter(4, 4),
 ):
     """Extrai o Chroma e identifica a atividade vocal por compasso.
 
@@ -25,20 +27,19 @@ def extract_chroma(
         - "chroma": vetor de 12 posições com as proporções das notas
         - "nota_dominante": nota predominante ou None se não houver voz ativa
         - "vocal_ativa": indica se há atividade vocal suficiente no compasso
-    """
 
-    # ---------------------------------------------------------
-    # Validação dos parâmetros
-    # ---------------------------------------------------------
+    Parâmetros temporais:
+        bpm: pulsos de semínima por minuto.
+        meter: instância de Meter que determina a duração do compasso.
+        offset: deslocamento inicial expresso em pulsos de semínima.
+
+    A duração do compasso é calculada por Meter.bar_duration(bpm).
+    """
     if not np.isscalar(bpm) or not np.isfinite(bpm) or bpm <= 0:
         raise ValueError("bpm deve ser um número finito maior que zero.")
 
-    if (
-        not isinstance(beats_per_bar, (int, np.integer))
-        or isinstance(beats_per_bar, bool)
-        or beats_per_bar <= 0
-    ):
-        raise ValueError("beats_per_bar deve ser um inteiro positivo.")
+    if not isinstance(meter, Meter):
+        raise TypeError("meter deve ser uma instância de Meter.")
 
     if not np.isscalar(offset) or not np.isfinite(offset):
         raise ValueError("offset deve ser um número finito.")
@@ -60,9 +61,6 @@ def extract_chroma(
     if not isinstance(quantizar_para_tom, (bool, np.bool_)):
         raise ValueError("quantizar_para_tom deve ser booleano.")
 
-    # ---------------------------------------------------------
-    # Conversão e validação dos vetores
-    # ---------------------------------------------------------
     time = np.asarray(time, dtype=float)
     frequency = np.asarray(frequency, dtype=float)
     confidence = np.asarray(confidence, dtype=float)
@@ -71,9 +69,7 @@ def extract_chroma(
         raise ValueError("time, frequency e confidence devem ser vetores 1D.")
 
     if not (len(time) == len(frequency) == len(confidence)):
-        raise ValueError(
-            "time, frequency e confidence devem ter o mesmo tamanho."
-        )
+        raise ValueError("time, frequency e confidence devem ter o mesmo tamanho.")
 
     if len(time) == 0:
         raise ValueError("Os vetores de entrada não podem estar vazios.")
@@ -84,37 +80,24 @@ def extract_chroma(
     if not np.all(np.diff(time) > 0):
         raise ValueError("time deve ser estritamente crescente.")
 
-    # Frequências e confianças inválidas serão desconsideradas.
-    # Valores negativos de frequência não são aceitos como válidos.
     if np.any(frequency < 0):
         raise ValueError("frequency não pode conter valores negativos.")
 
     if np.any(confidence[np.isfinite(confidence)] < 0):
         raise ValueError("confidence não pode conter valores negativos.")
 
-    # ---------------------------------------------------------
-    # Preparação temporal e tonal
-    # ---------------------------------------------------------
-    seconds_per_beat = 60.0 / bpm
-    seconds_per_bar = seconds_per_beat * beats_per_bar
-    seconds_per_unidade = seconds_per_bar
-
+    seconds_per_beat = meter.beat_duration(bpm)
+    seconds_per_bar = meter.bar_duration(bpm)
     t_anacruse = offset * seconds_per_beat
 
     tonica_idx, indices_escala = get_scale_notes(tom)
-
     if not 0 <= tonica_idx < 12:
         raise ValueError("A tônica retornada por get_scale_notes é inválida.")
 
     total_duration = time[-1] - time[0]
-
-    # Mantém a referência temporal relativa ao início do vetor.
     time_relativo = time - time[0]
-
     total_unidades = int(
-        np.ceil(
-            (total_duration - t_anacruse) / seconds_per_unidade
-        )
+        np.ceil((total_duration - t_anacruse) / seconds_per_bar)
     )
 
     if total_unidades <= 0:
@@ -123,23 +106,13 @@ def extract_chroma(
         )
 
     unidades = []
-
-    # ---------------------------------------------------------
-    # Extração por compasso
-    # ---------------------------------------------------------
     for uidx in range(total_unidades):
-        t_start = t_anacruse + (uidx * seconds_per_unidade)
-        t_end = t_start + seconds_per_unidade
-
-        mask_unidade = (
-            (time_relativo >= t_start)
-            & (time_relativo < t_end)
-        )
+        t_start = t_anacruse + uidx * seconds_per_bar
+        t_end = t_start + seconds_per_bar
+        mask_unidade = (time_relativo >= t_start) & (time_relativo < t_end)
 
         freqs_u = frequency[mask_unidade]
         confs_u = confidence[mask_unidade]
-
-        # Identifica frames com frequência e confiança válidas.
         frames_com_voz = (
             np.isfinite(freqs_u)
             & np.isfinite(confs_u)
@@ -148,47 +121,31 @@ def extract_chroma(
         )
 
         total_frames = len(freqs_u)
-
         razao_cantada = (
-            np.sum(frames_com_voz) / total_frames
-            if total_frames > 0
-            else 0.0
+            np.sum(frames_com_voz) / total_frames if total_frames else 0.0
         )
-
         vocal_ativa = razao_cantada >= min_voiced_ratio
 
         chroma_vector = np.zeros(12, dtype=float)
         nota_dominante = None
 
-        # Só extrai chroma quando há atividade vocal suficiente.
         if vocal_ativa:
             valid_freqs = freqs_u[frames_com_voz]
-
             raw_midis = 69 + 12 * np.log2(valid_freqs / 440.0)
 
             for midi in raw_midis:
                 pitch_class = int(np.round(midi)) % 12
-
-                if (
-                    not quantizar_para_tom
-                    or pitch_class in indices_escala
-                ):
+                if not quantizar_para_tom or pitch_class in indices_escala:
                     chroma_vector[pitch_class] += 1
 
             soma = chroma_vector.sum()
-
-            # Pode não haver notas restantes após a quantização.
             if soma > 0:
                 chroma_vector /= soma
-                nota_dominante = NOTE_NAMES[
-                    np.argmax(chroma_vector)
-                ]
+                nota_dominante = NOTE_NAMES[np.argmax(chroma_vector)]
             else:
-                # Não inventa evidência tonal quando nenhuma nota
-                # sobrevive à quantização.
                 vocal_ativa = False
 
-        item = {
+        unidades.append({
             "unidade": uidx + 1,
             "compasso": uidx + 1,
             "tempo_inicio": round(t_start, 2),
@@ -196,8 +153,6 @@ def extract_chroma(
             "chroma": chroma_vector,
             "nota_dominante": nota_dominante,
             "vocal_ativa": vocal_ativa,
-        }
-
-        unidades.append(item)
+        })
 
     return pd.DataFrame(unidades)
