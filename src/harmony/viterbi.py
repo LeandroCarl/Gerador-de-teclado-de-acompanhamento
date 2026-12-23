@@ -94,27 +94,6 @@ def _custo_emissao(chroma_medio, info, indices_escala):
     return custo
 
 
-def mesclar_em_segmentos(caminho, blocos):
-    segmentos = []
-
-    for (bloco_df, _), nome in zip(blocos, caminho):
-        t_ini = float(bloco_df["tempo_inicio"].iloc[0])
-        t_fim = float(bloco_df["tempo_fim"].iloc[-1])
-
-        if segmentos and segmentos[-1]["acorde"] == nome:
-            segmentos[-1]["tempo_fim"] = t_fim
-            segmentos[-1]["num_blocos"] += 1
-        else:
-            segmentos.append({
-                "acorde": nome,
-                "tempo_inicio": t_ini,
-                "tempo_fim": t_fim,
-                "num_blocos": 1,
-            })
-
-    return segmentos
-
-
 def custo_transicao(
     a,
     b,
@@ -223,141 +202,93 @@ def suggest_chords_viterbi(
     custo_permanencia=0.4,
     peso_grau=0.15,
 ):
-    """
-    Decodifica a sequência de acordes via Viterbi.
+    """Sugere um acorde por compasso e devolve o DataFrame enriquecido.
 
-    Cada linha do DataFrame representa um compasso.
-    Compassos sem voz válida não participam da decodificação.
-    """
+    Cada linha representa um compasso. Os compassos são agrupados em blocos
+    para o cálculo do chroma médio, mas um único Viterbi global escolhe a
+    sequência harmônica de todos os blocos ativos.
 
-    if tamanho_bloco < 1:
-        raise ValueError(
-            "tamanho_bloco deve ser maior ou igual a 1."
-        )
+    Compassos sem atividade vocal válida não participam da decodificação:
+    recebem o acorde do bloco ativo anterior; os blocos silenciosos iniciais
+    recebem o primeiro acorde ativo. O DataFrame original não é modificado.
+    """
+    if df_compassos is None or not hasattr(df_compassos, "columns"):
+        raise TypeError("df_compassos deve ser um pandas DataFrame.")
 
     if df_compassos.empty:
-        raise ValueError(
-            "df_compassos não pode estar vazio."
-        )
+        raise ValueError("df_compassos não pode estar vazio.")
 
-    colunas_obrigatorias = {
-        "chroma",
-        "tempo_inicio",
-        "tempo_fim",
-    }
-
+    colunas_obrigatorias = {"chroma", "tempo_inicio", "tempo_fim"}
     faltantes = colunas_obrigatorias - set(df_compassos.columns)
-
     if faltantes:
         raise ValueError(
             f"Colunas ausentes no DataFrame: {sorted(faltantes)}"
         )
 
-    if peso_transicao < 0:
-        raise ValueError(
-            "peso_transicao não pode ser negativo."
-        )
+    if (
+        not isinstance(tamanho_bloco, (int, np.integer))
+        or isinstance(tamanho_bloco, (bool, np.bool_))
+        or tamanho_bloco < 1
+    ):
+        raise ValueError("tamanho_bloco deve ser um inteiro maior que zero.")
 
-    if peso_grau < 0:
-        raise ValueError(
-            "peso_grau não pode ser negativo."
-        )
+    for nome_parametro, valor in (
+        ("peso_transicao", peso_transicao),
+        ("peso_grau", peso_grau),
+        ("custo_permanencia", custo_permanencia),
+    ):
+        if valor < 0:
+            raise ValueError(f"{nome_parametro} não pode ser negativo.")
 
-    if custo_permanencia < 0:
-        raise ValueError(
-            "custo_permanencia não pode ser negativo."
-        )
+    df_resultado = df_compassos.copy()
 
     campo = generate_harmonic_field(tom_raiz)
     _, indices_escala = get_scale_notes(tom_raiz)
     _, modo = extract_tone_and_mode(tom_raiz)
 
-    funcao_map = (
-        FUNCAO_MENOR if modo == "menor" else FUNCAO_MAIOR
-    )
-
+    funcao_map = FUNCAO_MENOR if modo == "menor" else FUNCAO_MAIOR
     funcoes = {
         nome: funcao_map.get(info["grau"], "T")
         for nome, info in campo.items()
     }
-
-    graus = {
-        nome: info["grau"]
-        for nome, info in campo.items()
-    }
-
+    graus = {nome: info["grau"] for nome, info in campo.items()}
     nomes_acordes = list(campo.keys())
 
-    # Agrupa compassos e calcula chroma somente com os ativos.
-    blocos_info = _preparar_blocos(
-        df_compassos,
-        tamanho_bloco
-    )
-
-    # Mantém a estrutura usada pelas funções de segmentação.
-    blocos = [
-        (info["dados"], info["chroma"])
-        for info in blocos_info
-    ]
-
-    # Índices dos blocos que possuem informação vocal.
+    # Agrupa compassos e calcula o chroma médio de cada bloco.
+    # Esta etapa mantém a lógica original: somente compassos vocais ativos
+    # entram na média; blocos silenciosos não entram no Viterbi.
+    blocos_info = _preparar_blocos(df_resultado, tamanho_bloco)
     indices_ativos = [
-        i
-        for i, info in enumerate(blocos_info)
-        if info["ativo"]
+        i for i, info in enumerate(blocos_info) if info["ativo"]
     ]
 
-    # Se nenhum compasso possui voz válida, não há evidência
-    # para sugerir acordes.
+    # Sem evidência vocal, todas as sugestões ficam nulas.
     if not indices_ativos:
-        caminho = [None] * len(blocos)
+        df_resultado["acorde"] = [None] * len(df_resultado)
+        df_resultado["funcao"] = [None] * len(df_resultado)
+        return df_resultado
 
-        acordes_finais = [
-            None for _ in range(len(df_compassos))
-        ]
-
-        segmentos = mesclar_em_segmentos(
-            caminho,
-            blocos
-        )
-
-        return (
-            acordes_finais,
-            caminho,
-            funcoes,
-            segmentos
-        )
-
-    # Viterbi considera exclusivamente os blocos ativos.
+    # Viterbi global: todos os blocos ativos participam da mesma
+    # programação dinâmica, sem reiniciar a otimização a cada bloco.
     n = len(indices_ativos)
-
     dp = [dict() for _ in range(n)]
     bt = [dict() for _ in range(n)]
 
-    # Inicialização.
     primeiro_bloco = blocos_info[indices_ativos[0]]
-
     for nome in nomes_acordes:
         dp[0][nome] = _custo_emissao(
-            primeiro_bloco["chroma"],
-            campo[nome],
-            indices_escala
+            primeiro_bloco["chroma"], campo[nome], indices_escala
         )
-
         bt[0][nome] = None
 
-    # Recorrência.
     for t in range(1, n):
         info_bloco = blocos_info[indices_ativos[t]]
         chroma_medio = info_bloco["chroma"]
 
         for nome in nomes_acordes:
             emissao = _custo_emissao(
-                chroma_medio,
-                campo[nome],
-                indices_escala
+                chroma_medio, campo[nome], indices_escala
             )
-
             melhor_custo = float("inf")
             melhor_prev = None
 
@@ -372,12 +303,7 @@ def suggest_chords_viterbi(
                     peso_transicao,
                     peso_grau,
                 )
-
-                total = (
-                    dp[t - 1][prev]
-                    + transicao
-                    + emissao
-                )
+                total = dp[t - 1][prev] + transicao + emissao
 
                 if total < melhor_custo:
                     melhor_custo = total
@@ -386,59 +312,35 @@ def suggest_chords_viterbi(
             dp[t][nome] = melhor_custo
             bt[t][nome] = melhor_prev
 
-    # Traceback dos blocos ativos.
-    ultimo = min(
-        dp[-1],
-        key=dp[-1].get
-    )
-
+    # Recupera o melhor caminho global dos blocos ativos.
+    ultimo = min(dp[-1], key=dp[-1].get)
     caminho_ativo = [ultimo]
-
     for t in range(n - 1, 0, -1):
-        caminho_ativo.append(
-            bt[t][caminho_ativo[-1]]
-        )
-
+        caminho_ativo.append(bt[t][caminho_ativo[-1]])
     caminho_ativo.reverse()
 
-    # Reconstrói o caminho incluindo os blocos silenciosos.
-    # Um bloco silencioso herda o último acorde ativo.
-    # Blocos silenciosos no início recebem o primeiro acorde ativo.
-    caminho = [None] * len(blocos)
-
+    # Reconstitui a sequência incluindo os blocos silenciosos.
+    caminho_blocos = [None] * len(blocos_info)
     primeiro_acorde = caminho_ativo[0]
 
     for i in range(indices_ativos[0]):
-        caminho[i] = primeiro_acorde
+        caminho_blocos[i] = primeiro_acorde
 
     for indice, acorde in zip(indices_ativos, caminho_ativo):
-        caminho[indice] = acorde
+        caminho_blocos[indice] = acorde
 
     ultimo_acorde = primeiro_acorde
-
-    for i in range(len(caminho)):
-        if caminho[i] is None:
-            caminho[i] = ultimo_acorde
+    for i in range(len(caminho_blocos)):
+        if caminho_blocos[i] is None:
+            caminho_blocos[i] = ultimo_acorde
         else:
-            ultimo_acorde = caminho[i]
+            ultimo_acorde = caminho_blocos[i]
 
-    # Expande cada acorde para os compassos originais.
+    # Expande o acorde de cada bloco para todas as linhas/compassos dele.
     acordes_finais = []
+    for info_bloco, nome in zip(blocos_info, caminho_blocos):
+        acordes_finais.extend([nome] * len(info_bloco["dados"]))
 
-    for (bloco, _), nome in zip(blocos, caminho):
-        acordes_finais.extend(
-            [nome] * len(bloco)
-        )
-
-    # Mescla segmentos consecutivos do mesmo acorde.
-    segmentos = mesclar_em_segmentos(
-        caminho,
-        blocos
-    )
-
-    return (
-        acordes_finais,
-        caminho,
-        funcoes,
-        segmentos
-    )
+    df_resultado["acorde"] = acordes_finais
+    df_resultado["funcao"] = df_resultado["acorde"].map(funcoes)
+    return df_resultado

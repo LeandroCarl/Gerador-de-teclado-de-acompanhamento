@@ -17,18 +17,21 @@ def arrange_chord_sequence(
     limite_fill_sec=2.0,
     incluir_bateria=True,
     meter=Meter(4, 4),
+    estilo="pop",
 ):
-    """Gera o arranjo MIDI usando um acorde por linha do DataFrame.
+    """Gera o arranjo MIDI usando acorde e proporção vocal por compasso.
 
-    O DataFrame deve conter as colunas "tempo_inicio", "tempo_fim",
-    "vocal_ativa" e "acorde". Cada linha representa um compasso.
-    A bateria oferece padrões básicos em 3/4, 4/4 e 6/8.
+    O DataFrame deve conter "tempo_inicio", "tempo_fim", "acorde" e
+    "razao_cantada". "vocal_ativa" pode permanecer no DataFrame para a
+    análise harmônica, mas não determina os estados rítmicos.
+    O parâmetro estilo seleciona 'pop', 'bossa_nova' ou 'reggae'.
+    O estilo seleciona a levada do teclado e o padrão correspondente de bateria.
     """
     if dataframe is None or not hasattr(dataframe, "columns"):
         raise TypeError("dataframe deve ser um pandas DataFrame.")
 
     colunas_necessarias = {
-        "tempo_inicio", "tempo_fim", "vocal_ativa", "acorde"
+        "tempo_inicio", "tempo_fim", "acorde", "razao_cantada"
     }
     colunas_ausentes = colunas_necessarias.difference(dataframe.columns)
     if colunas_ausentes:
@@ -41,6 +44,10 @@ def arrange_chord_sequence(
         raise ValueError("bpm deve ser maior que zero.")
     if not isinstance(meter, Meter):
         raise TypeError("meter deve ser uma instância de Meter.")
+    if estilo not in ("pop", "bossa_nova", "reggae"):
+        raise ValueError(
+            "estilo deve ser 'pop', 'bossa_nova' ou 'reggae'."
+        )
 
     assinatura = (meter.numerator, meter.denominator)
     if assinatura not in ((3, 4), (4, 4), (6, 8)):
@@ -60,7 +67,6 @@ def arrange_chord_sequence(
     campo_harmonico = generate_harmonic_field(tom_raiz)
     todos_eventos = []
     voicing_anterior = None
-    tempo_silencio_acumulado = 0.0
 
     for _, linha in dados.iterrows():
         nome_acorde = linha["acorde"]
@@ -81,22 +87,23 @@ def arrange_chord_sequence(
         melhor_voicing = select_best_voicing(voicing_anterior, candidatos)
         voicing_anterior = melhor_voicing
 
-        voz_ativa = bool(linha["vocal_ativa"])
-        if voz_ativa:
-            tempo_silencio_acumulado = 0.0
-            estado_atual = 0
-        else:
-            tempo_silencio_acumulado += duracao_compasso
-            estado_atual = 3 if tempo_silencio_acumulado <= limite_fill_sec else 2
+        razao_cantada = float(linha["razao_cantada"])
+        if not np.isfinite(razao_cantada) or not 0.0 <= razao_cantada <= 1.0:
+            raise ValueError(
+                "razao_cantada deve estar entre 0 e 1 em todos os compassos."
+            )
 
         eventos_compasso = gerar_padrao_por_estado(
-            estado=estado_atual,
+            estado=None,
             t_start=t_ini,
             duracao_seg=duracao_compasso,
             nota_baixo=nota_baixo,
             voicing_md=melhor_voicing,
             bpm=bpm,
             compound=compound,
+            estilo=estilo,
+            meter=meter,
+            razao_cantada=razao_cantada,
         )
         todos_eventos.extend(eventos_compasso)
 
@@ -105,6 +112,7 @@ def arrange_chord_sequence(
                 bar_idx=0,
                 bpm=bpm,
                 meter=meter,
+                estilo=estilo,
             )
             for evento in eventos_bateria:
                 evento["start"] = round(evento["start"] + t_ini, 4)

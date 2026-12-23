@@ -1,8 +1,9 @@
+
 import numpy as np
 import pandas as pd
 
 from src.arranger.meter import Meter
-from src.harmony.harmony import NOTE_NAMES, get_scale_notes
+from src.harmony.harmony import NOTE_NAMES
 
 
 def extract_chroma(
@@ -10,10 +11,8 @@ def extract_chroma(
     frequency,
     confidence,
     bpm,
-    tom,
     conf_thresh=0,
     offset=0.0,
-    quantizar_para_tom=False,
     min_voiced_ratio=0.15,
     meter=Meter(4, 4),
 ):
@@ -25,8 +24,12 @@ def extract_chroma(
         - "tempo_inicio": início do compasso em segundos
         - "tempo_fim": fim do compasso em segundos
         - "chroma": vetor de 12 posições com as proporções das notas
-        - "nota_dominante": nota predominante ou None se não houver voz ativa
-        - "vocal_ativa": indica se há atividade vocal suficiente no compasso
+        - "nota_dominante": nota predominante ou None se não houver
+          informação harmônica suficiente
+        - "vocal_ativa": indica se há atividade vocal suficiente para
+          permitir a extração do chroma
+        - "razao_cantada": proporção de quadros com voz detectada,
+          independentemente de vocal_ativa
 
     Parâmetros temporais:
         bpm: pulsos de semínima por minuto.
@@ -58,9 +61,6 @@ def extract_chroma(
     ):
         raise ValueError("min_voiced_ratio deve estar entre 0 e 1.")
 
-    if not isinstance(quantizar_para_tom, (bool, np.bool_)):
-        raise ValueError("quantizar_para_tom deve ser booleano.")
-
     time = np.asarray(time, dtype=float)
     frequency = np.asarray(frequency, dtype=float)
     confidence = np.asarray(confidence, dtype=float)
@@ -90,10 +90,6 @@ def extract_chroma(
     seconds_per_bar = meter.bar_duration(bpm)
     t_anacruse = offset * seconds_per_beat
 
-    tonica_idx, indices_escala = get_scale_notes(tom)
-    if not 0 <= tonica_idx < 12:
-        raise ValueError("A tônica retornada por get_scale_notes é inválida.")
-
     total_duration = time[-1] - time[0]
     time_relativo = time - time[0]
     total_unidades = int(
@@ -113,6 +109,7 @@ def extract_chroma(
 
         freqs_u = frequency[mask_unidade]
         confs_u = confidence[mask_unidade]
+
         frames_com_voz = (
             np.isfinite(freqs_u)
             & np.isfinite(confs_u)
@@ -122,7 +119,8 @@ def extract_chroma(
 
         total_frames = len(freqs_u)
         razao_cantada = (
-            np.sum(frames_com_voz) / total_frames if total_frames else 0.0
+            float(np.sum(frames_com_voz) / total_frames)
+            if total_frames else 0.0
         )
         vocal_ativa = razao_cantada >= min_voiced_ratio
 
@@ -135,8 +133,7 @@ def extract_chroma(
 
             for midi in raw_midis:
                 pitch_class = int(np.round(midi)) % 12
-                if not quantizar_para_tom or pitch_class in indices_escala:
-                    chroma_vector[pitch_class] += 1
+                chroma_vector[pitch_class] += 1
 
             soma = chroma_vector.sum()
             if soma > 0:
@@ -153,6 +150,7 @@ def extract_chroma(
             "chroma": chroma_vector,
             "nota_dominante": nota_dominante,
             "vocal_ativa": vocal_ativa,
+            "razao_cantada": razao_cantada,
         })
 
     return pd.DataFrame(unidades)

@@ -1,6 +1,22 @@
 import numpy as np
 
 
+def _estado_por_razao_cantada(razao_cantada):
+    """Mapeia proporção vocal para densidade: pouca voz = mais preenchimento."""
+    if not np.isscalar(razao_cantada) or not np.isfinite(razao_cantada):
+        raise ValueError("razao_cantada deve ser um número finito entre 0 e 1.")
+    if not 0 <= razao_cantada <= 1:
+        raise ValueError("razao_cantada deve estar entre 0 e 1.")
+
+    if razao_cantada < 0.25:
+        return 3
+    if razao_cantada < 0.50:
+        return 2
+    if razao_cantada < 0.75:
+        return 1
+    return 0
+
+
 def gerar_bloco_sustentado(t_start, duracao_seg, nota_baixo, voicing_md, bpm=120, compound=False):
     """Estado 0: Baixa densidade.
 
@@ -156,8 +172,174 @@ def gerar_fill_in_agudo(t_start, duracao_seg, nota_baixo, voicing_md, bpm=120, c
     return eventos
 
 
-def gerar_padrao_por_estado(estado, t_start, duracao_seg, nota_baixo, voicing_md, bpm=120, compound=False):
-    """Mapeia o estado atual para a função rítmica do segmento."""
+def _evento(note, start, duration, velocity):
+    return {
+        "note": int(note),
+        "start": round(start, 4),
+        "duration": round(max(duration, 0.05), 4),
+        "velocity": int(velocity),
+        "channel": 0,
+    }
+
+
+def gerar_bossa_nova(t_start, duracao_seg, nota_baixo, voicing_md,
+                     bpm=120, estado=0, compound=False, meter=None):
+    """Levada de bossa nova com baixo alternado e acordes sincopados.
+
+    Em 4/4, o motivo principal de acordes é ataque nos tempos 1 e 2,
+    seguido de ataque no contratempo do tempo 3. O baixo alterna
+    fundamental e quinta nos tempos 1 e 3.
+
+    Em 3/4 e 6/8, o motivo é adaptado à duração da métrica, sem deixar
+    eventos ultrapassarem o compasso recebido.
+    """
+    from src.arranger.meter import Meter
+
+    if bpm <= 0:
+        raise ValueError("BPM deve ser positivo.")
+    if meter is None:
+        meter = Meter(4, 4)
+    elif not isinstance(meter, Meter):
+        raise TypeError("meter deve ser uma instância de Meter.")
+
+    assinatura = (meter.numerator, meter.denominator)
+    padroes = {
+        # Posições em unidades de semínima.
+        (4, 4): ((0.0, 2.0), (0.0, 1.0, 2.5)),
+        (3, 4): ((0.0, 1.5), (0.0, 1.0, 2.5)),
+        (6, 8): ((0.0, 1.5), (0.0, 1.0, 2.5)),
+    }
+    if assinatura not in padroes:
+        raise ValueError("Bossa nova suporta 3/4, 4/4 e 6/8.")
+
+    posicoes_baixo, motivo_acordes = padroes[assinatura]
+    # Estados mais densos acrescentam ataques ao motivo, sem transformar
+    # a levada em um padrão contínuo de colcheias.
+    complementos = {
+        0: (),
+        1: (3.5,) if assinatura == (4, 4) else (),
+        2: (3.5,) if assinatura == (4, 4) else (1.5,),
+        3: (0.5, 3.5) if assinatura == (4, 4) else (0.5, 1.5),
+    }
+    posicoes_acorde = tuple(sorted(set(
+        motivo_acordes + complementos.get(int(estado), ())
+    )))
+
+    beat_sec = 60.0 / bpm
+    fim = t_start + duracao_seg
+    eventos = []
+
+    for indice, pos in enumerate(posicoes_baixo):
+        inicio = t_start + pos * beat_sec
+        if inicio >= fim:
+            continue
+        nota = nota_baixo if indice % 2 == 0 else nota_baixo + 7
+        dur = min(beat_sec * 0.85, fim - inicio)
+        eventos.append(_evento(
+            nota, inicio, dur, 66 if estado == 0 else 74
+        ))
+
+    velocidade_acorde = (52, 58, 62, 66)[max(0, min(int(estado), 3))]
+    duracao_acorde = beat_sec * (0.32 if estado < 3 else 0.25)
+    for pos in posicoes_acorde:
+        inicio = t_start + pos * beat_sec
+        if inicio >= fim:
+            continue
+        dur = min(duracao_acorde, fim - inicio)
+        for note in voicing_md:
+            eventos.append(_evento(
+                note, inicio, dur, velocidade_acorde
+            ))
+
+    return eventos
+
+
+def gerar_reggae(t_start, duracao_seg, nota_baixo, voicing_md,
+                  bpm=120, estado=0, compound=False, meter=None):
+    """Levada reggae com baixo espaçado e acordes curtos nos contratempos.
+
+    4/4: baixo no início do compasso; acordes nas quatro colcheias fracas.
+    3/4: baixo no início; acordes nas três colcheias fracas.
+    6/8: baixo no início de cada grupo de três colcheias; acordes nas
+    colcheias 3 e 6 (última subdivisão de cada grupo).
+    """
+    from src.arranger.meter import Meter
+
+    if bpm <= 0:
+        raise ValueError("BPM deve ser positivo.")
+    if meter is None:
+        meter = Meter(4, 4)
+    elif not isinstance(meter, Meter):
+        raise TypeError("meter deve ser uma instância de Meter.")
+
+    assinatura = (meter.numerator, meter.denominator)
+    padroes = {
+        (4, 4): ((0,), (1, 3, 5, 7)),
+        (3, 4): ((0,), (1, 3, 5)),
+        (6, 8): ((0, 3), (2, 5)),
+    }
+    if assinatura not in padroes:
+        raise ValueError("Reggae suporta 3/4, 4/4 e 6/8.")
+
+    posicoes_baixo, posicoes_acorde = padroes[assinatura]
+    beat_sec = 60.0 / bpm
+    eighth = beat_sec / 2.0
+    fim = t_start + duracao_seg
+    eventos = []
+
+    # A distribuição rítmica permanece estável em todos os estados.
+    vel_baixo = 75 if estado in (0, 1) else 82
+    vel_acorde = (56, 62, 68, 72)[max(0, min(int(estado), 3))]
+
+    for indice, pos in enumerate(posicoes_baixo):
+        inicio = t_start + pos * eighth
+        if inicio >= fim:
+            continue
+        nota = nota_baixo if indice % 2 == 0 else nota_baixo + 7
+        duracao_baixo = beat_sec * (1.25 if assinatura == (6, 8) else 0.8)
+        eventos.append(_evento(
+            nota, inicio, min(duracao_baixo, fim - inicio), vel_baixo
+        ))
+
+    duracao_acorde = eighth * 0.45
+    for pos in posicoes_acorde:
+        inicio = t_start + pos * eighth
+        if inicio >= fim:
+            continue
+        for note in voicing_md:
+            eventos.append(_evento(
+                note, inicio, min(duracao_acorde, fim - inicio), vel_acorde
+            ))
+
+    return eventos
+
+
+def gerar_padrao_por_estado(estado, t_start, duracao_seg, nota_baixo,
+                            voicing_md, bpm=120, compound=False, estilo="pop",
+                            meter=None, razao_cantada=None):
+    """Seleciona o padrão pelo gênero e pela proporção cantada.
+
+    razao_cantada, quando informada, substitui a seleção externa de estado.
+    estado permanece disponível para compatibilidade com chamadas antigas.
+    """
+    if razao_cantada is not None:
+        estado = _estado_por_razao_cantada(razao_cantada)
+    elif estado is None:
+        raise ValueError("Informe razao_cantada ou um estado válido.")
+
+    if estilo == "bossa_nova":
+        return gerar_bossa_nova(
+            t_start, duracao_seg, nota_baixo, voicing_md,
+            bpm=bpm, estado=estado, compound=compound, meter=meter
+        )
+    if estilo == "reggae":
+        return gerar_reggae(
+            t_start, duracao_seg, nota_baixo, voicing_md,
+            bpm=bpm, estado=estado, compound=compound, meter=meter
+        )
+    if estilo != "pop":
+        raise ValueError("estilo deve ser 'pop', 'bossa_nova' ou 'reggae'.")
+
     mapa_estados = {
         0: gerar_bloco_sustentado,
         1: gerar_pulso_colcheias,
@@ -165,4 +347,7 @@ def gerar_padrao_por_estado(estado, t_start, duracao_seg, nota_baixo, voicing_md
         3: gerar_fill_in_agudo,
     }
     funcao_geradora = mapa_estados.get(estado, gerar_bloco_sustentado)
-    return funcao_geradora(t_start, duracao_seg, nota_baixo, voicing_md, bpm, compound=compound)
+    return funcao_geradora(
+        t_start, duracao_seg, nota_baixo, voicing_md, bpm,
+        compound=compound
+    )
