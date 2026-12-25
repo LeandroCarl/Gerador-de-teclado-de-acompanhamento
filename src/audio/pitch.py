@@ -2,6 +2,7 @@ import librosa
 import numpy as np
 import IPython.display as ipd
 import matplotlib.pyplot as plt
+from src.arranger.meter import Meter
 
 def extract_f0_pyin(y, sr, fmin=65.0, fmax=1046.0, frame_length=2048, hop_length=512):
     """
@@ -35,52 +36,59 @@ def extract_f0_pyin(y, sr, fmin=65.0, fmax=1046.0, frame_length=2048, hop_length
 
     return times, frequency_clean, confidence_clean
 
-def listen_beats(y, sr, bpm, beats_per_bar=4, offset=0.0):
+def listen_beats(y, sr, bpm, meter=Meter(4, 4), offset=0.0):
     duracao_total = len(y) / sr
-    tempo_batida = 60.0 / bpm
-    
-    # 1. Calcula quando o PRIMEIRO tempo forte (Downbeat) acontece no áudio
+    tempo_batida = (60.0 / bpm) * (4.0 / meter.denominator)
+    duracao_compasso = meter.numerator * tempo_batida
+
+    # 1. Calcula quando o primeiro tempo forte (downbeat) acontece
     t_primeiro_downbeat = offset * tempo_batida
 
-    # 2. Gera os tempos fortes (1500 Hz) a partir do primeiro downbeat
-    beat_times_fortes = np.arange(t_primeiro_downbeat, duracao_total, tempo_batida * beats_per_bar)
+    # 2. Gera os tempos fortes a partir do primeiro downbeat
+    beat_times_fortes = np.arange(
+        t_primeiro_downbeat,
+        duracao_total,
+        duracao_compasso
+    )
 
-    # 3. Gera TODOS os tempos da música (fortes + fracos)
-    # Se houver anacruse, gera batidas fracos também no trecho antes do tempo 1
+    # 3. Gera todos os tempos da música
     inicio_da_grade = t_primeiro_downbeat % tempo_batida
-    beat_times_todos = np.arange(inicio_da_grade, duracao_total, tempo_batida)
+    beat_times_todos = np.arange(
+        inicio_da_grade,
+        duracao_total,
+        tempo_batida
+    )
 
-    # 4. Os tempos fracos (800 Hz) são todos os tempos EXCETO os tempos fortes
-    # Usamos tolerancia de ponto flutuante para comparar os timestamps
+    # 4. Identifica os tempos fracos
     beat_times_fracos = np.array([
-        t for t in beat_times_todos 
+        t for t in beat_times_todos
         if not np.any(np.isclose(t, beat_times_fortes, atol=1e-4))
     ])
 
-    # 5. Gera o sinal de áudio dos clicks agudos (Fortes)
+    # 5. Gera os clicks dos tempos fortes
     clicks_fortes = np.zeros(len(y))
     if len(beat_times_fortes) > 0:
         clicks_fortes = librosa.clicks(
-            times=beat_times_fortes, 
-            sr=sr, 
-            click_freq=1500.0, 
+            times=beat_times_fortes,
+            sr=sr,
+            click_freq=1500.0,
             length=len(y)
         )
 
-    # 6. Gera o sinal de áudio dos clicks graves (Fracos)
+    # 6. Gera os clicks dos tempos fracos
     clicks_fracos = np.zeros(len(y))
     if len(beat_times_fracos) > 0:
         clicks_fracos = librosa.clicks(
-            times=beat_times_fracos, 
-            sr=sr, 
-            click_freq=800.0, 
+            times=beat_times_fracos,
+            sr=sr,
+            click_freq=800.0,
             length=len(y)
         )
 
-    # Combina ambos os clicks e exibe o áudio
+    # 7. Combina os clicks com o áudio original
     clicks_totais = clicks_fortes + (clicks_fracos * 0.7)
     audio_mix = y + clicks_totais * 0.5
-    
+
     ipd.display(ipd.Audio(audio_mix, rate=sr))
 
 def cut_vocal(
@@ -88,63 +96,43 @@ def cut_vocal(
     bpm=90,
     compasso_inicio=1,
     compasso_fim=4,
-    beats_per_bar=4,
+    meter=Meter(4, 4),
     offset=0.0,
     detect_first_onset=True,
     sr=22050,
 ):
-    """Recorta o áudio vocal alinhando a grade temporal ao primeiro ataque vocal detectado.
-
-    Args:
-        caminho_audio (str): Caminho do arquivo de áudio vocal.
-        bpm (float): Tempos por minuto.
-        compasso_inicio (int): Compasso inicial do recorte (base 1).
-        compasso_fim (int): Compasso final do recorte.
-        beats_per_bar (int): Batidas por compasso.
-        offset (float): Deslocamento manual em tempos (ex: anacruse).
-        detect_first_onset (bool): Se True, localiza o início real do som vocal
-          via Librosa.
-        sr (int): Taxa de amostragem.
-
-    Returns:
-        tuple[np.ndarray, int]: Áudio recortado e taxa de amostragem.
-    """
     y, sr = librosa.load(caminho_audio, sr=sr, mono=True)
 
-    segundo_por_tempo = 60.0 / bpm
-    duracao_compasso = segundo_por_tempo * beats_per_bar
+    duracao_compasso = meter.bar_duration(bpm)
 
-    # Ponto de partida padrão baseado apenas no offset teórico
-    t_referencia = offset * segundo_por_tempo
+    t_referencia = offset * (60.0 / bpm)
 
     if detect_first_onset:
-        # 1. Calcula a curva de força de ataques (onset envelope)
         onset_env = librosa.onset.onset_strength(y=y, sr=sr)
 
-        # 2. Localiza os tempos de onset. backtrack=True busca o vale de energia
-        # imediatamente anterior ao pico, ideal para vozes que sobram no ataque.
         onsets = librosa.onset.onset_detect(
-            y=y, sr=sr, onset_envelope=onset_env, units="time", backtrack=True
+            y=y,
+            sr=sr,
+            onset_envelope=onset_env,
+            units="time",
+            backtrack=True,
         )
 
-        # 3. Alinha o primeiro tempo forte ao instante do primeiro ataque detectado
         if len(onsets) > 0:
-            primeiro_onset_sec = onsets[0]
-            t_referencia = primeiro_onset_sec + (offset * segundo_por_tempo)
+            t_referencia = onsets[0] + offset * (60.0 / bpm)
 
-    # Cálculo dos limites de tempo do corte
     tempo_inicio_sec = (
         compasso_inicio - 1
     ) * duracao_compasso + t_referencia
-    tempo_fim_sec = compasso_fim * duracao_compasso + t_referencia
 
-    # Converte para índices do vetor e aplica travas de segurança
+    tempo_fim_sec = (
+        compasso_fim
+    ) * duracao_compasso + t_referencia
+
     s_inicio = max(0, int(tempo_inicio_sec * sr))
     s_fim = min(len(y), int(tempo_fim_sec * sr))
 
-    y_recortado = y[s_inicio:s_fim]
-
-    return y_recortado, sr
+    return y[s_inicio:s_fim], sr
 
 def show_spectrum(time, frequency, confident, conf_thresh, y, sr):
   filtered_frequency = np.where((confident > conf_thresh) & (frequency > 0), frequency, np.nan)
