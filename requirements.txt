@@ -3,3 +3,6 @@ numpy
 pandas
 scipy
 matplotlib
+pretty_midi
+soundfile
+pyfluidsynth
