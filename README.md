@@ -165,4 +165,4 @@ Para executar os exemplos, é necessário configurar o caminho da gravação voc
 
 Este projeto explora a aplicação de técnicas de processamento digital de áudio, teoria musical e algoritmos de geração procedural para automatizar a criação de acompanhamentos instrumentais a partir de melodias vocais.
 
-A organização modular separa as etapas de análise de áudio, reconhecimento harmônico, geração do acompanhamento e renderização. Essa estrutura facilita a manutenção do código e permite aprimorar cada etapa de forma localizada, reduzindo a necessidade de alterações nos demais módulos.
+A organização modular separa as etapas de análise de áudio, reconhecimento harmônico, geração do acompanhamento e renderização. Essa estrutura facilita a manutenção do código e permite aprimorar cada etapa de forma localizada, diminuindo a necessidade de alterações nos demais módulos.
